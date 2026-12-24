@@ -615,3 +615,31 @@ async def train(
             chosen = DECLINE_MODELS[int(final_weights.argmax())]
             print(f"Epoch [{epoch+1}/{epochs}], Loss: {loss:.4f}, model: {chosen}")
             yield (epoch + 1, loss, chosen, *[float(w) for w in final_weights])
+
+
+@workflow.result(train, title="Decline identification", columns=12)
+def report(run):
+    """The page a run leaves in the project's results: the identified model, the weights of
+    the five models over the epochs, and the loss."""
+    import perdlit as pl
+
+    names = ["Exponential", "Harmonic", "Hyperbolic", "Weibull", "Power-law exponential"]
+    last = run.last or (0, 0.0, DECLINE_MODELS[0], *[0.0] * len(names))
+    best = DECLINE_MODELS.index(last[2])
+    with pl.cell(1, 1, width=4, height=2):
+        pl.metric("Identified model", names[best])
+    with pl.cell(5, 1, width=4, height=2):
+        pl.metric("Its weight", last[3 + best], fmt=".3f")
+    with pl.cell(9, 1, width=4, height=2):
+        pl.metric("Loss at the end", run, field=1, delta=f"after {last[0]:,} epochs")
+    with pl.cell(1, 3, width=12, height=6):
+        pl.line_chart(run, x=0, y=[3, 4, 5, 6, 7], labels=["epoch", "Weight of the model"], legend=names)
+    with pl.cell(1, 9, width=8, height=5):
+        pl.line_chart(run, x=0, y=1, labels=["epoch", "Loss"], y_scale="log")
+    with pl.cell(9, 9, width=4, height=5):
+        pl.table([{"Model": n, "Weight": round(w, 4)} for n, w in zip(names, last[3:])])
+    with pl.cell(1, 14, width=12):
+        pl.caption(
+            "The weights stay uniform for the first third of the epochs while the models fit their "
+            "parameters, then move towards the model whose curve fits the rates best."
+        )

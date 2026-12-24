@@ -6,6 +6,7 @@ publish there.
 """
 
 import asyncio
+import json
 import struct
 import tomllib
 from pathlib import Path
@@ -98,3 +99,70 @@ def test_the_page_renders():
     summary = check_page("page", "workflow")
     assert [button["label"] for button in summary["buttons"]] == ["Train"]
     assert summary["registered_ops"] == ["train"]
+
+
+def flat(node):
+    yield node
+    for child in node.get("children") or []:
+        yield from flat(child)
+
+
+def page_with(content: bytes):
+    """The page's elements with ``content`` as its connected file."""
+    from perdlit._context import Session, UploadedFile
+    from perdlit._runs import RunTable
+    from perdlit._script import ScriptRunner
+
+    runner, session = ScriptRunner("page"), Session(id="s")
+
+    def elements():
+        tree = runner.run(session, RunTable()).tree()
+        return [node for region in ("main", "sidebar") for node in flat(tree[region])]
+
+    source = next(node for node in elements() if node["type"] == "radio")
+    session.values[source["id"]] = "Your own rates"
+    data = next(node for node in elements() if node["type"] == "get_data")
+    session.uploads[data["id"]] = UploadedFile(name="field.json", type="application/json", data=content)
+    nodes = elements()
+    assert not [node for node in nodes if node["type"] == "error"]
+    return data, nodes
+
+
+def test_the_page_trains_on_a_connected_file():
+    records = [
+        {"well": w, "days": t, "oil_rate": q / t, "gas_rate": 2 * q / t}
+        for w, q in (("A-1", 90), ("B-2", 60))
+        for t in range(1, 31)
+    ]
+    data, nodes = page_with(json.dumps(records).encode())
+    assert (data["label"], data["data_type"]) == ("Rate history", "production-data")
+    chart = next(node for node in nodes if node["type"] == "chart")
+    assert chart["legend"] == ["A-1", "B-2"] and chart["labels"] == ["days", "stb/d"]
+    assert chart["data"]["rows"][0] == [1.0, 90.0, 60.0]
+    assert next(node for node in nodes if node["type"] == "button")["has_callable"] is True
+    rate = next(node for node in nodes if node.get("label") == "Rate")
+    assert rate["options"] == ["oil_rate", "gas_rate"]
+
+
+def test_the_page_says_why_a_file_cannot_be_used():
+    lone = [{"well": "A-1", "days": 1, "oil_rate": 5}]
+    for records, reason in ((lone, "has a single oil rate"), ([{**lone[0], "oil_rate": None, "bhp": 9}], "no oil rate")):
+        _, nodes = page_with(json.dumps(records).encode())
+        assert any(reason in str(node.get("body")) for node in nodes if node["type"] == "markdown")
+        assert next(node for node in nodes if node["type"] == "button")["has_callable"] is False
+
+
+def test_a_run_leaves_a_result():
+    from perd_results import check
+    from perdlit.results import Recorder, check_results
+
+    assert check_results(workflow.workflow) == ["Decline identification"]
+    recorder = Recorder(workflow.workflow.results, {})
+    for epoch in range(1, 61):
+        recorder.push((epoch, 1.0 / epoch, "hyperbolic", 0.1, 0.1, 0.6, 0.1, 0.1))
+    ((title, raw),) = recorder.documents()
+    document = json.loads(raw)
+    assert title == "Decline identification" and check(document).startswith("12 metric:1,1,4,2")
+    figures = [visual["data"].get("value") for visual in document["visuals"][:3]]
+    assert figures == ["Hyperbolic", 0.6, 1 / 60]
+    assert len(document["visuals"][3]["data"]["series"]) == 5

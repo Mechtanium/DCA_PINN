@@ -12,6 +12,7 @@ On PERD it is the workflow `dca_pinn`: a Python API, and an app page that trains
 | --- | --- |
 | `workflow.py` | The model and `train`, the operation PERD serves. |
 | `page.py` | The app page, written with perdlit. |
+| `histories.py` | Rate histories as JSON files, and their form as `train`'s input stream. |
 | `perd.toml` | The compute class (`small`) and the Store listing. |
 | `requirements.txt` | CPU-only torch and numpy. The build installs `perd-worker` itself. |
 | `favicon.ico` | The icon on the desktop and in the Store; `assets/` holds its SVG sources and `build_favicon.py`. |
@@ -25,7 +26,7 @@ In the PERD console, open your project, then **Workflows › Publish new**, past
 ```bash
 pip install perd
 export PERD_API_KEY=pak_...
-python -m perd workflow publish --git https://github.com/Mechtanium/DCA_PINN --name "DCA PINN" --version 0.3.0
+python -m perd workflow publish --git https://github.com/Mechtanium/DCA_PINN --name "DCA PINN" --version 0.4.0
 ```
 
 PERD builds the image from its own Dockerfile (`python:3.12-slim`, `requirements.txt`, then `perd-worker`), reads `perd.toml`, describes the contract, dry-runs the page and lists the version. API keys are issued under **Settings › Account › API keys** in the console.
@@ -71,13 +72,35 @@ asyncio.run(main())
 - `Di, b, Dinf, n, T` hold the generating parameters (`synthetic_declines` writes them, 0 for the parameters a model does not use). `train` does not read them: it fits the parameters of all five models itself.
 - Residuals skip `t <= 0`, where the Weibull and power-law exponential curves fall infinitely fast.
 
+### A rate history as a file
+
+The page reads the rates of real wells from PERD's file manager, as **production data**. This data type is shared by all workflows and is a JSON list with one record per well and time.
+
+```json
+[
+  {"well": "A-1", "date": "2024-01-01", "oil_rate": 4180.0, "gas_rate": 2150.0},
+  {"well": "A-1", "date": "2024-01-02", "oil_rate": 4171.2, "gas_rate": 2148.5},
+  {"well": "B-2", "date": "2024-01-01", "oil_rate": 2650.0, "gas_rate": 1310.0}
+]
+```
+
+A file may have other column names and units. The upload window asks for them, and PERD converts the rates to stb/d and Mscf/d. The page fits the oil, gas or water rate, by its user's choice, against the days since the file's first date. Records without that rate are left out, and the last record counts for a repeated time. The model reads equally many steps from all wells, so longer histories are thinned evenly to the shortest well and to 500 steps, with their first and last rates kept. The page states these changes next to the chart.
+
+A CSV table becomes a JSON file with pandas:
+
+```bash
+python -c "import pandas; pandas.read_csv('rates.csv').to_json('rates.json', orient='records')"
+```
+
+`histories.from_records` turns the records into the rows of `train` for a Python caller.
+
 ### The output stream
 
 On the first epoch and then once per `report_every` epochs, `train` streams `(epoch, loss, model, w_exponential, w_harmonic, w_hyperbolic, w_weibull, w_power_law_exponential)`: `model` is the name of the model with the largest weight, and the five weights sum to 1. They stay at 0.2 for the first third of the epochs.
 
 ## The app page
 
-[`page.py`](page.py) gives the workflow a face. It is a **perdlit** page, the Streamlit-shaped UI library inside `perd-worker`, and it runs on the workspace's own compute: on a workspace's desktop, the workflow's icon opens it in a tab. The page generates declines with `synthetic_declines` (a model or Random, wells, time steps, noise and seed) or reads an uploaded CSV of `t, q, Di, b, Dinf, n, T` rows, shows the wells' curves and the true model, and puts `train` on a button:
+[`page.py`](page.py) gives the workflow a face. It is a **perdlit** page, the Streamlit-shaped UI library inside `perd-worker`, and it runs on the workspace's own compute: on a workspace's desktop, the workflow's icon opens it in a tab. The page generates declines with `synthetic_declines` (a model or Random, wells, time steps, noise and seed), or takes [a rate history](#a-rate-history-as-a-file) that its user picks from the file manager with the **Rate history** button. It shows the wells' curves and the true model, if it is known, and puts `train` on a button:
 
 ```python
 run = pl.button("Train", callable=train, args=[rows, wells, epochs], kwargs={"learning_rate": learning_rate, ...})
@@ -86,17 +109,21 @@ pl.line_chart(run, x=0, y=[3, 4, 5, 6, 7], legend=["Exponential", "Harmonic", "H
 pl.line_chart(run, x=0, y=1, labels=["epoch", "loss"], y_scale="log")
 ```
 
-Pressing **Train** runs `train` as a job on the workspace's orchestrator, the same durable path a Python caller takes. Its items stream into the identified model, the true model's weight, the progress bar and the charts of the five weights and the loss, for all viewers of the page.
+Pressing **Train** runs `train` as a job on the workspace's orchestrator, the same durable path a Python caller takes. Its items stream into the identified model, the true model's weight, the progress bar and the charts of the five weights and the loss, for all viewers of the page. The synthetic declines can be saved as an example of the file's form.
+
+## The result page
+
+A run that ends without an error leaves a page in the project's **Results**, private to the person who started it, if the workspace has a shared disk. It shows the identified model, the weights of the five models over the epochs and the loss, and it opens at any time without a workspace. The function `report` at the end of `workflow.py` lays it out with the displays of the app page.
 
 ## Testing
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install "perd-worker[page]" pytest -r requirements.txt
+pip install "perd-worker[page]>=0.10" pytest -r requirements.txt
 pytest
 ```
 
-The tests run the checks of PERD's build (`perd.toml`, the contract, the page, the icon), test the physics (dq/dt against finite differences, the five residuals on their own curves, the shapes the loss compares) and check that training on any one model's declines drives that model's weight above 0.9. GitHub Actions runs them on pushes and pull requests.
+The tests run the checks of PERD's build (`perd.toml`, the contract, the page, the icon), read rate histories with gaps, repeats and unequal lengths, test the physics (dq/dt against finite differences, the five residuals on their own curves, the shapes the loss compares) and check that training on any one model's declines drives that model's weight above 0.9. GitHub Actions runs them on pushes and pull requests.
 
 To serve the worker locally:
 

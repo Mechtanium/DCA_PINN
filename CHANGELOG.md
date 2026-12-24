@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.0
+
+The page reads the rates of real wells from PERD's file manager. `train` keeps its name, its parameters and its stream items. The page needs perd-worker 0.10.
+
+### Changed
+
+- **A rate history is production data**, PERD's shared data type with `well`, `date` or `days`, and the oil, gas and water rates, picked with the **Rate history** button from the files its user may use. PERD checks the file and converts its units. The button replaces the upload of a CSV with seven columns, five of which held parameters that `train` never read.
+- The user picks the rate to fit. Records may come in any order, wells may have their own times, and gaps are left out. Histories longer than the shortest well or than 500 steps are thinned evenly, and the page says so.
+- The page names the wells in the chart's legend, and **Train** waits for data.
+
+### Added
+
+- **A result page.** A run leaves a page in the project's Results with the identified model, the weights over the epochs and the loss. It opens without a workspace and can be shared.
+- **Save as an example file** writes the synthetic declines as production data.
+- `histories.from_records` and `histories.to_records` for Python callers.
+
 ## 0.3.0
 
 `train` now identifies the decline model behind the rates. **Its output items change**, so callers that unpack `(epoch, loss)` must read the new items; its inputs and parameters are unchanged.

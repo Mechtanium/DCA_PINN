@@ -1,13 +1,16 @@
 """The DCA_PINN app page: a perdlit page over `train`.
 
 Launch this workflow as an app on PERD and visitors see this page: generate
-declines from a decline model (or upload rates), set the training
+declines from a decline model (or connect a rate history), set the training
 parameters, press Train, and watch the network's weights settle on the
 model behind the data.
 """
 
+import json
+
 import perdlit as pl
 
+from histories import RATES, from_records, rates_in, to_records
 from workflow import DECLINE_MODELS, synthetic_declines, train
 
 NAMES = {
@@ -18,6 +21,9 @@ NAMES = {
     "power_law_exponential": "Power-law exponential",
 }
 COLUMNS = ["t", "q", "Di", "b", "Dinf", "n", "T"]
+SYNTHETIC, OWN = "Synthetic decline", "Your own rates"
+#: The page holds the whole history to draw it, so its size is limited.
+MAX_RECORDS = 200_000
 
 pl.title("DCA PINN")
 pl.markdown(
@@ -30,17 +36,25 @@ pl.markdown(
 # ── Data ────────────────────────────────────────────────────────────────
 with pl.sidebar:
     pl.header("Data")
-    source = pl.radio("Source", ["Synthetic decline", "Upload CSV"])
-    if source == "Synthetic decline":
+    source = pl.radio("Source", [SYNTHETIC, OWN])
+    history = None
+    if source == SYNTHETIC:
         choice = pl.selectbox("Decline model", ["Random"] + [NAMES[m] for m in DECLINE_MODELS])
         wells = pl.selectbox("Wells", [1, 2, 4, 8], index=2)
         steps = pl.slider("Time steps per well", 20, 500, 50, step=10)
         noise = pl.slider("Noise (% of the rate)", 0.0, 5.0, 0.0, step=0.5)
         seed = pl.number_input("Random seed", 0, 9999, 7)
-        uploaded = None
     else:
-        uploaded = pl.file_uploader("Rows: t, q, Di, b, Dinf, n, T", type=["csv"])
-        wells = pl.selectbox("Wells in the file (rows interleaved by step)", [1, 2, 4, 8], index=2)
+        history = pl.get_data(
+            "Rate history",
+            type="production-data",
+            key="history",
+            help="Production data with the rates of a few wells",
+        )
+        offered = rates_in(history.columns) if history is not None else []
+        rate = pl.selectbox("Rate", offered, key="rate") if len(offered) > 1 else (offered or ["oil_rate"])[0]
+        if len(offered) > 1:
+            pl.caption(f"The decline is fitted to the {RATES[rate].lower()}.")
 
     pl.header("Training")
     epochs = pl.number_input("Epochs", 1, 5000, 100)
@@ -53,41 +67,48 @@ with pl.sidebar:
         lambda_pde = pl.slider("Physics weight λ_pde", 0.0, 5.0, 1.0, step=0.1)
 
 
-def csv_rows(text: str):
-    rows = []
-    for line in text.splitlines():
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) != 7:
-            continue
-        try:
-            rows.append(tuple(float(p) for p in parts))
-        except ValueError:
-            continue  # header or junk line
-    return rows
+def read_history(data, rate):
+    """``(names, rows, notes, problem)`` of a connected file. The problem is for its owner, or None."""
+    if len(data) > MAX_RECORDS:
+        return [], [], [], f"It holds {len(data):,} records, and the page takes {MAX_RECORDS:,} at most."
+    try:
+        return *from_records(data.records(), rate), None
+    except ValueError as exc:
+        return [], [], [], str(exc)
 
 
-if uploaded is not None:
-    true_model = None
-    rows = csv_rows(uploaded.read().decode("utf-8", errors="replace"))
-elif source == "Synthetic decline":
+names, true_model, rows, notes, problem = [], None, [], [], None
+if source == SYNTHETIC:
     model = None if choice == "Random" else DECLINE_MODELS[[NAMES[m] for m in DECLINE_MODELS].index(choice)]
     true_model, rows = synthetic_declines(model, wells=wells, steps=steps, noise=noise / 100, seed=seed)
-else:
-    true_model, rows = None, []
+    names = [f"well {w + 1}" for w in range(wells)]
+elif history is not None:
+    # Read once per chosen file, not on every rerun of the page.
+    read = pl.session_state.get("read")
+    if read is None or read[0] is not history or read[1] != rate:
+        read = pl.session_state["read"] = (history, rate, *read_history(history, rate))
+    _, _, names, rows, notes, problem = read
+wells = len(names)
 
 # ── Preview ────────────────────────────────────────────────────────────
 pl.subheader("Data")
+if problem:
+    pl.markdown(f"**{history.name} cannot be used.** {problem}")
+elif source == OWN and history is None:
+    pl.markdown("Choose a file with **Rate history** on the left. The synthetic decline has a button for an example file.")
 left, right = pl.columns([2, 1])
 with left:
-    # One line per well: row i is step i // wells of well i % wells.
-    by_step = [rows[i : i + wells] for i in range(0, len(rows) - wells + 1, wells)]
-    table = [{"t": step[0][0], **{f"well {w + 1}": row[1] for w, row in enumerate(step)}} for step in by_step]
+    # One line per well, against its own times. Row i is step i // wells of well i % wells.
+    points = {}
+    for i, row in enumerate(rows):
+        points.setdefault(row[0], [row[0]] + [None] * wells)[1 + i % wells] = row[1]
+    table = [points[t] for t in sorted(points)]
     pl.line_chart(
         table,
-        x="t",
-        y=[f"well {w + 1}" for w in range(wells)],
-        labels=["t", "q"],
-        legend=[f"well {w + 1}" for w in range(wells)],
+        x=0,
+        y=list(range(1, wells + 1)) or 1,
+        labels=["t", "q"] if history is None else ["days", history.unit(rate)],
+        legend=names,
         height=260,
         key="data",
     )
@@ -95,7 +116,16 @@ with right:
     pl.metric("True model", NAMES[true_model] if true_model else "unknown")
     pl.metric("Wells", wells)
     pl.metric("Time steps", len(rows) // wells if wells else 0)
-    pl.caption("Rows are (t, q, Di, b, Dinf, n, T), interleaved by step; train reads t and q.")
+    for note in notes:
+        pl.caption(note)
+    if source == SYNTHETIC:
+        pl.download(
+            "Save as an example file",
+            lambda: json.dumps(to_records(rows, wells), indent=1).encode(),
+            filename="rate-history.json",
+            mime="application/json",
+            key="example",
+        )
 
 with pl.expander("First rows"):
     pl.dataframe([dict(zip(COLUMNS, r)) for r in rows[:20]], height=260)
@@ -106,6 +136,7 @@ run = pl.button(
     "Train",
     callable=train,
     args=[rows, wells, epochs],
+    disabled=not rows,
     kwargs={
         "learning_rate": learning_rate,
         "report_every": report_every,
